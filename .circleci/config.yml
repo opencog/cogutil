@@ -1,4 +1,4 @@
-version: 2.0
+version: 2.1
 
 jobs:
   cogutil:
@@ -211,7 +211,6 @@ jobs:
             - /ws/ccache
 
 workflows:
-  version: 2
   build-test-package:
     jobs:
       - cogutil
