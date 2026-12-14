@@ -1,0 +1,145 @@
+/** ConcurrentSetUTest.cxxtest ---
+ *
+ * Tests for concurrent_set, focused on the try_insert() conventions:
+ * try_insert() must follow the same family conventions as insert() --
+ * throw Canceled when the set is canceled, and honor the watermark
+ * backpressure -- while keeping its atomic first-insert semantics.
+ *
+ * Copyright (C) 2025 BrainyBlaze Dynamics, Inc.
+ *
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License v3 as
+ * published by the Free Software Foundation and including the exceptions
+ * at http://opencog.org/wiki/Licenses
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program; if not, write to:
+ * Free Software Foundation, Inc.,
+ * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+ */
+
+#include <opencog/util/concurrent_set.h>
+#include <opencog/util/Logger.h>
+#include <thread>
+#include <chrono>
+#include <atomic>
+#include <vector>
+
+using namespace opencog;
+using namespace std;
+
+class ConcurrentSetUTest : public CxxTest::TestSuite
+{
+public:
+	ConcurrentSetUTest() {
+		logger().set_print_to_stdout_flag(true);
+		logger().set_level(Logger::DEBUG);
+	}
+
+	void test_try_insert_first_element() {
+		concurrent_set<int> the_set;
+		auto result = the_set.try_insert(42);
+		// Empty set: the item is inserted; nullopt signals "you did it".
+		TS_ASSERT(not result.has_value());
+		TS_ASSERT_EQUALS(the_set.size(), size_t(1));
+	}
+
+	void test_try_insert_returns_representative() {
+		concurrent_set<int> the_set;
+		the_set.try_insert(42);
+		auto result = the_set.try_insert(99);
+		// Non-empty set: no insert is performed; the existing element
+		// is returned as the representative.
+		TS_ASSERT(result.has_value());
+		TS_ASSERT_EQUALS(*result, 42);
+		TS_ASSERT_EQUALS(the_set.size(), size_t(1));
+	}
+
+	void test_try_insert_race_for_first_element() {
+		// N threads racing to insert the first element: exactly one
+		// insert wins; the losers observe the winner as representative.
+		concurrent_set<int> the_set;
+		constexpr int NTHREADS = 8;
+		atomic<int> winners(0);
+		vector<thread> threads;
+		for (int i = 0; i < NTHREADS; i++)
+		{
+			threads.emplace_back([&, i]() {
+				auto result = the_set.try_insert(int(i));
+				if (not result.has_value()) winners++;
+			});
+		}
+		for (auto& t : threads) t.join();
+		TS_ASSERT_EQUALS(winners.load(), 1);
+		TS_ASSERT_EQUALS(the_set.size(), size_t(1));
+	}
+
+	void test_try_insert_throws_when_canceled() {
+		concurrent_set<int> the_set;
+		the_set.cancel();
+		// Family convention: insert-side ops throw Canceled when closed.
+		TS_ASSERT_THROWS_ANYTHING(the_set.try_insert(42));
+		TS_ASSERT_EQUALS(the_set.size(), size_t(0));
+	}
+
+	void test_try_insert_throws_when_canceled_nonempty() {
+		concurrent_set<int> the_set;
+		the_set.try_insert(42);
+		the_set.cancel();
+		// The canceled check comes first, even when a representative
+		// could be returned.
+		TS_ASSERT_THROWS_ANYTHING(the_set.try_insert(99));
+		TS_ASSERT_EQUALS(the_set.size(), size_t(1));
+	}
+
+	void test_try_insert_works_after_open() {
+		concurrent_set<int> the_set;
+		the_set.try_insert(42);
+		the_set.cancel();
+		the_set.open();  // cancel_reset()
+		auto result = the_set.try_insert(99);
+		TS_ASSERT(result.has_value());
+		TS_ASSERT_EQUALS(*result, 42);
+	}
+
+	void test_try_insert_blocks_at_high_watermark() {
+		// A high watermark of 0 blocks even the first insert, exactly
+		// like insert() would; cancel() wakes the blocked inserter.
+		concurrent_set<int> the_set;
+		the_set.set_watermarks(0, 0);
+
+		atomic<bool> started(false);
+		atomic<bool> completed(false);
+		atomic<bool> caught(false);
+
+		thread inserter([&]() {
+			started = true;
+			try {
+				the_set.try_insert(42);  // should block
+				completed = true;
+			} catch (concurrent_set<int>::Canceled&) {
+				caught = true;
+			}
+		});
+
+		// Give the inserter time to block.
+		this_thread::sleep_for(chrono::milliseconds(100));
+
+		TS_ASSERT(started);
+		TS_ASSERT(not completed);   // still blocked
+		TS_ASSERT(the_set.is_full());
+
+		// cancel() wakes the blocked inserter; it throws Canceled.
+		the_set.cancel();
+		inserter.join();
+
+		TS_ASSERT(caught);
+		TS_ASSERT(not completed);
+		TS_ASSERT_EQUALS(the_set.size(), size_t(0));
+	}
+};

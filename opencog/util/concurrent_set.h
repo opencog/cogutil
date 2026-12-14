@@ -182,15 +182,46 @@ public:
     /// If the set is empty, insert the item and return std::nullopt.
     /// If the set is non-empty, return a representative from the set;
     /// The insert is NOT performed.
+    ///
+    /// This follows the same conventions as insert(): throws Canceled
+    /// if the set is canceled, and blocks at the high watermark (with
+    /// hysteresis) while waiting to insert.
     std::optional<Element> try_insert(Element&& item)
     {
-        std::lock_guard<std::mutex> lock(the_mutex);
-        if (the_set.empty())
+        std::unique_lock<std::mutex> lock(the_mutex);
+        if (is_canceled) throw Canceled();
+
+        // If the set is non-empty, return a representative; no insert.
+        if (not the_set.empty()) return *the_set.begin();
+
+        // Block if the set is at or above the high watermark, just
+        // like insert() does.
+        bool was_blocked = false;
+        if (the_set.size() >= _high_watermark)
         {
-            the_set.insert(std::move(item));
-            return std::nullopt;
+            was_blocked = true;
+            _blocked_inserters++;
+            while (the_set.size() >= _high_watermark and not is_canceled)
+            {
+                _watermark_cond.wait(lock);
+            }
+            _blocked_inserters--;
+            if (is_canceled) throw Canceled();
         }
-        return *the_set.begin();
+
+        // Re-check: another thread may have inserted the first element
+        // while this thread was blocked at the watermark.
+        if (not the_set.empty()) return *the_set.begin();
+
+        the_set.insert(std::move(item));
+
+        lock.unlock();
+        the_cond.notify_one();
+
+        if (was_blocked and _blocked_inserters > 0)
+            _watermark_cond.notify_all();
+
+        return std::nullopt;
     }
 
     /// Remove the Element from the set. Return number of Elements
