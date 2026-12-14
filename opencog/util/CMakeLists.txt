@@ -98,6 +98,7 @@ INSTALL(FILES
 	async_method_caller.h
 	backtrace-symbols.h
 	Counter.h
+	concurrent_map.h
 	concurrent_queue.h
 	concurrent_set.h
 	concurrent_stack.h

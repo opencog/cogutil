@@ -1,0 +1,443 @@
+/** ConcurrentMapUTest.cxxtest ---
+ *
+ * Tests for concurrent_map: keyed storage with the concurrent_* family's
+ * producer/consumer blocking semantics, watermark backpressure, and
+ * cancel/close lifecycle.
+ *
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License v3 as
+ * published by the Free Software Foundation and including the exceptions
+ * at http://opencog.org/wiki/Licenses
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program; if not, write to:
+ * Free Software Foundation, Inc.,
+ * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+ */
+
+#include <opencog/util/concurrent_map.h>
+#include <opencog/util/Logger.h>
+#include <thread>
+#include <chrono>
+#include <atomic>
+#include <vector>
+
+using namespace opencog;
+using namespace std;
+
+class ConcurrentMapUTest : public CxxTest::TestSuite
+{
+public:
+	ConcurrentMapUTest() {
+		logger().set_print_to_stdout_flag(true);
+		logger().set_level(Logger::DEBUG);
+	}
+
+	// --- Basic keyed ops ---
+
+	void test_basic_ops() {
+		concurrent_map<int, int> the_map;
+		TS_ASSERT(the_map.is_empty());
+		TS_ASSERT_EQUALS(the_map.size(), size_t(0));
+
+		TS_ASSERT(the_map.insert(1, 10));     // inserted
+		TS_ASSERT(not the_map.insert(1, 99)); // unique keys: not inserted
+		TS_ASSERT_EQUALS(the_map.size(), size_t(1));
+
+		auto found = the_map.lookup(1);
+		TS_ASSERT(found.has_value());
+		TS_ASSERT_EQUALS(*found, 10);
+		TS_ASSERT(not the_map.lookup(2).has_value());
+
+		TS_ASSERT_EQUALS(the_map.erase(1), size_t(1));
+		TS_ASSERT_EQUALS(the_map.erase(1), size_t(0));
+		TS_ASSERT(the_map.is_empty());
+	}
+
+	void test_snapshot_peek_clear() {
+		concurrent_map<int, int> the_map;
+		TS_ASSERT(the_map.insert(1, 10));
+		TS_ASSERT(the_map.insert(2, 20));
+		TS_ASSERT_EQUALS(the_map.snapshot().size(), size_t(2));
+
+		auto peeked = the_map.peek();
+		TS_ASSERT(peeked.has_value());
+		// Unordered: arbitrary entry, value is 10 or 20.
+		TS_ASSERT(*peeked == 10 or *peeked == 20);
+
+		the_map.clear();
+		TS_ASSERT(the_map.is_empty());
+		TS_ASSERT(not the_map.peek().has_value());
+	}
+
+	// --- try_insert (find-or-create) ---
+
+	void test_try_insert_create_then_existing() {
+		concurrent_map<int, int> the_map;
+		auto first = the_map.try_insert(7, []() { return 70; });
+		TS_ASSERT_EQUALS(first, 70);
+		TS_ASSERT_EQUALS(the_map.size(), size_t(1));
+
+		// Second call: the key exists; the factory must NOT run.
+		bool factory_ran = false;
+		auto second = the_map.try_insert(7, [&]() { factory_ran = true; return 999; });
+		TS_ASSERT_EQUALS(second, 70);   // existing value returned
+		TS_ASSERT(not factory_ran);
+		TS_ASSERT_EQUALS(the_map.size(), size_t(1));
+	}
+
+	void test_try_insert_race_same_key() {
+		// N threads racing on the same NEW key: exactly one entry,
+		// and every thread observes the winning value.
+		concurrent_map<int, int> the_map;
+		constexpr int NTHREADS = 8;
+		atomic<int> factory_calls(0);
+		vector<int> results(NTHREADS, -1);
+
+		vector<thread> threads;
+		for (int i = 0; i < NTHREADS; i++)
+		{
+			threads.emplace_back([&, i]() {
+				results[i] = the_map.try_insert(42, [&]() { return factory_calls++; });
+			});
+		}
+		for (auto& t : threads) t.join();
+
+		TS_ASSERT_EQUALS(the_map.size(), size_t(1));
+		int expected = results[0];
+		for (int i = 1; i < NTHREADS; i++)
+		{
+			TS_ASSERT_EQUALS(results[i], expected);
+		}
+		TS_ASSERT(factory_calls.load() >= 1);
+	}
+
+	void test_try_insert_blocks_at_high_watermark() {
+		// A high watermark of 0 blocks the create path, exactly like
+		// insert(); cancel() wakes the blocked inserter.
+		concurrent_map<int, int> the_map;
+		the_map.set_watermarks(0, 0);
+
+		atomic<bool> started(false);
+		atomic<bool> completed(false);
+		atomic<bool> caught(false);
+
+		thread inserter([&]() {
+			started = true;
+			try {
+				the_map.try_insert(42, []() { return 70; });  // should block
+				completed = true;
+			} catch (concurrent_map<int, int>::Canceled&) {
+				caught = true;
+			}
+		});
+
+		this_thread::sleep_for(chrono::milliseconds(100));
+		TS_ASSERT(started);
+		TS_ASSERT(not completed);   // still blocked
+		TS_ASSERT(the_map.is_full());
+
+		the_map.cancel();
+		inserter.join();
+		TS_ASSERT(caught);
+		TS_ASSERT(not completed);
+		TS_ASSERT_EQUALS(the_map.size(), size_t(0));
+	}
+
+	void test_try_insert_fast_path_not_blocked_by_watermark() {
+		// An EXISTING key is returned at once, without watermark
+		// blocking, even when the map is at the high watermark.
+		concurrent_map<int, int> the_map;
+		the_map.set_watermarks(2, 1);
+		TS_ASSERT(the_map.insert(1, 10));
+		TS_ASSERT(the_map.insert(2, 20));
+		// Map is now at the high watermark; a new-key create would block.
+		TS_ASSERT(the_map.is_full());
+
+		bool factory_ran = false;
+		auto value = the_map.try_insert(1, [&]() { factory_ran = true; return 999; });
+		TS_ASSERT_EQUALS(value, 10);      // existing value, returned at once
+		TS_ASSERT(not factory_ran);
+	}
+
+	// --- Blocking take; drain-then-Canceled contract ---
+
+	void test_insert_wakes_blocked_taker() {
+		concurrent_map<int, int> the_map;
+		atomic<bool> got(false);
+		int value = 0;
+
+		thread taker([&]() {
+			the_map.get(value);
+			got = true;
+		});
+
+		this_thread::sleep_for(chrono::milliseconds(100));
+		TS_ASSERT(not got);
+
+		TS_ASSERT(the_map.insert(7, 70));
+		taker.join();
+		TS_ASSERT(got);
+		TS_ASSERT_EQUALS(value, 70);
+	}
+
+	void test_pair_take_wakes_blocked_taker() {
+		concurrent_map<int, int> the_map;
+		atomic<bool> got(false);
+		pair<int, int> entry(-1, -1);
+
+		thread taker([&]() {
+			the_map.get(entry);
+			got = true;
+		});
+
+		this_thread::sleep_for(chrono::milliseconds(100));
+		TS_ASSERT(not got);
+
+		TS_ASSERT(the_map.insert(7, 70));
+		taker.join();
+		TS_ASSERT(got);
+		TS_ASSERT_EQUALS(entry.first, 7);
+		TS_ASSERT_EQUALS(entry.second, 70);
+	}
+
+	void test_drain_then_canceled() {
+		concurrent_map<int, int> the_map;
+		TS_ASSERT(the_map.insert(1, 10));
+		TS_ASSERT(the_map.insert(2, 20));
+		the_map.close();
+
+		int value = 0;
+		// A closed map is drained via the non-blocking takes.
+		TS_ASSERT(the_map.try_get(value));
+		TS_ASSERT(the_map.try_get(value));
+		TS_ASSERT(not the_map.try_get(value));
+
+		// Blocking takes throw Canceled once closed.
+		TS_ASSERT_THROWS_ANYTHING(the_map.get(value));
+		TS_ASSERT_THROWS_ANYTHING(the_map.value_get());
+
+		// wait_and_take_all never throws; empty when drained.
+		auto all = the_map.wait_and_take_all();
+		TS_ASSERT_EQUALS(all.size(), size_t(0));
+	}
+
+	void test_get_throws_when_canceled_even_with_entries() {
+		// The siblings' COMMON_COND_WAIT contract: a blocking take
+		// throws Canceled as soon as the map is canceled, EVEN IF
+		// ENTRIES REMAIN; it does not drain after close. Remaining
+		// entries are drained via try_get / wait_and_take_all.
+		concurrent_map<int, int> the_map;
+		TS_ASSERT(the_map.insert(1, 10));
+		the_map.close();
+
+		int value = 0;
+		TS_ASSERT_THROWS_ANYTHING(the_map.get(value));
+		TS_ASSERT_THROWS_ANYTHING(the_map.value_get());
+		TS_ASSERT_EQUALS(the_map.size(), size_t(1));   // entry untouched
+
+		// Drainable via the non-blocking takes:
+		TS_ASSERT(the_map.try_get(value));
+		TS_ASSERT_EQUALS(value, 10);
+		TS_ASSERT_EQUALS(the_map.size(), size_t(0));
+
+		auto all = the_map.wait_and_take_all();
+		TS_ASSERT_EQUALS(all.size(), size_t(0));
+	}
+
+	void test_try_get_on_empty() {
+		concurrent_map<int, int> the_map;
+		int value = 0;
+		TS_ASSERT(not the_map.try_get(value));
+		TS_ASSERT_EQUALS(the_map.try_get(size_t(3)).size(), size_t(0));
+		pair<int, int> entry;
+		TS_ASSERT(not the_map.try_get(entry));
+	}
+
+	void test_bulk_try_get() {
+		concurrent_map<int, int> the_map;
+		for (int i = 0; i < 5; i++) the_map.insert(i, i * 10);
+
+		auto taken = the_map.try_get(size_t(3));
+		TS_ASSERT_EQUALS(taken.size(), size_t(3));
+		TS_ASSERT_EQUALS(the_map.size(), size_t(2));
+
+		// Fewer remaining than requested: returns what exists.
+		auto rest = the_map.try_get(size_t(10));
+		TS_ASSERT_EQUALS(rest.size(), size_t(2));
+		TS_ASSERT(the_map.is_empty());
+	}
+
+	void test_pair_take_returns_key() {
+		concurrent_map<int, int> the_map;
+		TS_ASSERT(the_map.insert(7, 70));
+
+		pair<int, int> entry;
+		TS_ASSERT(the_map.try_get(entry));
+		TS_ASSERT_EQUALS(entry.first, 7);
+		TS_ASSERT_EQUALS(entry.second, 70);
+		TS_ASSERT(the_map.is_empty());   // take erases the entry
+	}
+
+	void test_reverse_flag_is_arbitrary() {
+		// The map is unordered: reverse has no meaning; both settings
+		// return an arbitrary entry. (Kept for API symmetry.)
+		concurrent_map<int, int> the_map;
+		for (int i = 0; i < 4; i++) the_map.insert(i, i * 10);
+
+		int value = 0;
+		TS_ASSERT(the_map.try_get(value, false));
+		TS_ASSERT(the_map.try_get(value, true));
+		TS_ASSERT_EQUALS(the_map.size(), size_t(2));
+	}
+
+	// --- Watermarks ---
+
+	void test_watermarks_and_hysteresis() {
+		concurrent_map<int, int> the_map;
+		the_map.set_watermarks(5, 3);
+		TS_ASSERT(not the_map.is_full());
+
+		for (int i = 0; i < 5; i++) the_map.insert(i, i);
+		TS_ASSERT(the_map.is_full());
+
+		// A sixth insert blocks at the high watermark.
+		atomic<bool> push_started(false);
+		atomic<bool> push_completed(false);
+		thread pusher([&]() {
+			push_started = true;
+			the_map.insert(99, 99);   // should block
+			push_completed = true;
+		});
+
+		this_thread::sleep_for(chrono::milliseconds(100));
+		TS_ASSERT(push_started);
+		TS_ASSERT(not push_completed);
+		TS_ASSERT(the_map.is_full());
+
+		// Remove entries to drop below the low watermark (hysteresis).
+		// NOTE: only the take-side ops (try_get/get) send the watermark
+		// hysteresis notification; erase() does not — so drain via
+		// try_get, mirroring WatermarkUTest's use of pop() for the queue.
+		int value = 0;
+		TS_ASSERT(the_map.try_get(value));
+		TS_ASSERT(the_map.try_get(value));
+		TS_ASSERT(the_map.try_get(value));
+
+		pusher.join();
+		TS_ASSERT(push_completed);
+	}
+
+	// --- Multithreaded producer/consumer ---
+
+	void test_producer_consumer() {
+		concurrent_map<int, int> the_map;
+		constexpr int NPROD = 4;
+		constexpr int NPER = 100;
+		constexpr int NENT = NPROD * NPER;
+
+		atomic<int> consumed(0);
+		atomic<long> sum(0);
+
+		vector<thread> producers;
+		for (int p = 0; p < NPROD; p++)
+		{
+			producers.emplace_back([&, p]() {
+				for (int i = 0; i < NPER; i++)
+				{
+					int key = p * NPER + i;
+					the_map.insert(key, key * 2);
+				}
+			});
+		}
+
+		vector<thread> consumers;
+		for (int c = 0; c < 3; c++)
+		{
+			consumers.emplace_back([&]() {
+				while (true)
+				{
+					try {
+						int value = the_map.value_get();
+						sum += value;
+						consumed++;
+					} catch (concurrent_map<int, int>::Canceled&) {
+						break;
+					}
+				}
+			});
+		}
+
+		for (auto& t : producers) t.join();
+		the_map.close();   // consumers' blocking takes throw Canceled; they exit
+		for (auto& t : consumers) t.join();
+
+		// Drain the remainder: closing the map ends the blocking-take
+		// stream immediately (value_get throws, even with entries left);
+		// leftovers come out via the non-blocking take.
+		int value = 0;
+		while (the_map.try_get(value))
+		{
+			sum += value;
+			consumed++;
+		}
+
+		// No lost or duplicated entries.
+		TS_ASSERT_EQUALS(consumed.load(), NENT);
+		long expected = 0;
+		for (int k = 0; k < NENT; k++) expected += 2LL * k;
+		TS_ASSERT_EQUALS(sum.load(), expected);
+		TS_ASSERT_EQUALS(the_map.size(), size_t(0));
+	}
+
+	// --- Lifecycle and quirks ---
+
+	void test_double_cancel_throws() {
+		concurrent_map<int, int> the_map;
+		the_map.cancel();
+		TS_ASSERT(the_map.is_closed());
+		TS_ASSERT_THROWS_ANYTHING(the_map.cancel());
+		TS_ASSERT_THROWS_ANYTHING(the_map.close());
+	}
+
+	void test_insert_throws_when_canceled() {
+		concurrent_map<int, int> the_map;
+		the_map.cancel();
+		TS_ASSERT_THROWS_ANYTHING(the_map.insert(1, 10));
+		TS_ASSERT_THROWS_ANYTHING(the_map.try_insert(1, []() { return 10; }));
+	}
+
+	void test_is_empty_quirk() {
+		concurrent_map<int, int> the_map;
+		TS_ASSERT(the_map.is_empty());      // open: works, returns true
+		TS_ASSERT(the_map.insert(1, 10));
+		TS_ASSERT(not the_map.is_empty());  // open: works, returns false
+		the_map.cancel();
+		TS_ASSERT_THROWS_ANYTHING(the_map.is_empty());
+		// ...but size() does NOT throw (sibling convention).
+		TS_ASSERT_EQUALS(the_map.size(), size_t(1));
+	}
+
+	void test_open_reopens() {
+		concurrent_map<int, int> the_map;
+		the_map.cancel();
+		the_map.open();   // cancel_reset()
+		TS_ASSERT(not the_map.is_closed());
+		TS_ASSERT(the_map.insert(1, 10));
+	}
+
+	void test_barrier() {
+		concurrent_map<int, int> the_map;
+		TS_ASSERT(the_map.insert(1, 10));
+		the_map.barrier();   // non-empty: returns at once
+
+		concurrent_map<int, int> other;
+		other.cancel();
+		TS_ASSERT_THROWS_ANYTHING(other.barrier());
+	}
+};
