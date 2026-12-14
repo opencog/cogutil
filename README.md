@@ -6,7 +6,7 @@ OpenCog Utilities
 The OpenCog utilities is a miscellaneous collection of C++ utilities
 use for typical programming tasks in multiple OpenCog projects.
 These include:
-* thread-safe queues, stacks and sets
+* thread-safe queues, stacks, sets and maps.
 * asynchronous method caller
 * thread-safe resource pool
 * thread-safe backtrace printing
