@@ -61,20 +61,30 @@ public:
     static Level get_level_from_string(const std::string&); // Ignoring case
     static const char* get_level_string(const Level);
 
+    /**
+     * Return the default log file location: "$TMPDIR/opencog.log" if the
+     * TMPDIR environment variable is set to a non-empty string, and
+     * "/tmp/opencog.log" otherwise. Used as the default file name of
+     * the Logger constructor.
+     */
+    static std::string default_log_filename();
+
     // ***********************************************/
     // Constructors/destructors
 
     /**
      * Messages will be appended to the passed file.
      *
-     * @param fileName The log file; defaults to /tmp/opencog.log, so
-     *        that log files do not clutter the current working directory
+     * @param fileName The log file; defaults to "$TMPDIR/opencog.log" if
+     *        the $TMPDIR environment variable is set, and to
+     *        /tmp/opencog.log otherwise, so that log files do not
+     *        clutter the current working directory
      * @param level Only messages with log-level less than or equal to
      *        level will be logged
      * @param timestampEnabled If true, a timestamp will be prefixed to
               every log message
      */
-    Logger(const std::string &fileName = "/tmp/opencog.log",
+    Logger(const std::string &fileName = default_log_filename(),
            Level level = INFO, bool timestampEnabled = true);
 
     Logger(const Logger&);

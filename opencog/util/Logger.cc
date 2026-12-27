@@ -322,6 +322,19 @@ void Logger::LogWriter::write_msg(const std::string &msg)
     }
 }
 
+// Return the default log file location: $TMPDIR/opencog.log if $TMPDIR
+// is set to a non-empty string, /tmp/opencog.log otherwise. (TMPDIR is
+// specified to be an absolute pathname, so use it as-is.)
+std::string Logger::default_log_filename()
+{
+    const char *tmpdir = getenv("TMPDIR");
+    if (tmpdir == nullptr || '\0' == tmpdir[0])
+    {
+        return "/tmp/opencog.log";
+    }
+    return std::string(tmpdir) + "/opencog.log";
+}
+
 Logger::Logger(const std::string &fname, Logger::Level level, bool tsEnabled)
     : error(*this), warn(*this), info(*this), debug(*this), fine(*this)
 {

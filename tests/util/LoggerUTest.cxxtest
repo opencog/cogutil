@@ -124,14 +124,41 @@ public:
         logger().info("Running LoggerUTest");
     }
 
-    // Verify that the default log file lives in /tmp, not in $cwd.
+    // Verify that the default log file lives in $TMPDIR (or /tmp when
+    // TMPDIR is unset), not in $cwd.
     void testDefaultLoggerLocation()
     {
-        Logger default_logger;
-        TS_ASSERT_EQUALS(default_logger.get_filename(), "/tmp/opencog.log");
+        const char *tmpdir = getenv("TMPDIR");
+        std::string expected;
+        if (tmpdir == nullptr || '\0' == tmpdir[0])
+            expected = "/tmp/opencog.log";
+        else
+            expected = std::string(tmpdir) + "/opencog.log";
 
-        // The singleton logger() uses the same default.
-        TS_ASSERT_EQUALS(logger().get_filename(), "/tmp/opencog.log");
+        Logger default_logger;
+        TS_ASSERT_EQUALS(default_logger.get_filename(), expected);
+    }
+
+    // Verify that the default log filename honors $TMPDIR.
+    void testDefaultLogFilenameWithTmpdir()
+    {
+        const char *saved = getenv("TMPDIR");
+        std::string saved_str = (saved == nullptr) ? "" : saved;
+
+        setenv("TMPDIR", "/my_tmpdir", 1);
+        TS_ASSERT_EQUALS(Logger::default_log_filename(),
+                         "/my_tmpdir/opencog.log");
+
+        // An empty TMPDIR must fall back to /tmp.
+        setenv("TMPDIR", "", 1);
+        TS_ASSERT_EQUALS(Logger::default_log_filename(), "/tmp/opencog.log");
+
+        unsetenv("TMPDIR");
+        TS_ASSERT_EQUALS(Logger::default_log_filename(), "/tmp/opencog.log");
+
+        // Restore the original environment.
+        if (saved == nullptr) unsetenv("TMPDIR");
+        else setenv("TMPDIR", saved_str.c_str(), 1);
     }
 
     unsigned int countLines(const char *filename)
