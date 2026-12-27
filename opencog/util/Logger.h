@@ -67,13 +67,14 @@ public:
     /**
      * Messages will be appended to the passed file.
      *
-     * @param fileName The log file
+     * @param fileName The log file; defaults to /tmp/opencog.log, so
+     *        that log files do not clutter the current working directory
      * @param level Only messages with log-level less than or equal to
      *        level will be logged
      * @param timestampEnabled If true, a timestamp will be prefixed to
               every log message
      */
-    Logger(const std::string &fileName = "opencog.log",
+    Logger(const std::string &fileName = "/tmp/opencog.log",
            Level level = INFO, bool timestampEnabled = true);
 
     Logger(const Logger&);

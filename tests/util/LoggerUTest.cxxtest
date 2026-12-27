@@ -124,6 +124,16 @@ public:
         logger().info("Running LoggerUTest");
     }
 
+    // Verify that the default log file lives in /tmp, not in $cwd.
+    void testDefaultLoggerLocation()
+    {
+        Logger default_logger;
+        TS_ASSERT_EQUALS(default_logger.get_filename(), "/tmp/opencog.log");
+
+        // The singleton logger() uses the same default.
+        TS_ASSERT_EQUALS(logger().get_filename(), "/tmp/opencog.log");
+    }
+
     unsigned int countLines(const char *filename)
     {
         unsigned int nLines = 0;
