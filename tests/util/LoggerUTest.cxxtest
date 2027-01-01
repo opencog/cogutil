@@ -334,4 +334,82 @@ public:
                           my_logger.get_print_to_stdout_flag());
     }
 
+    // The print-to-file flag defaults to true, can be cleared, and is
+    // copied by the copy constructor.
+    void testPrintToFileFlag()
+    {
+        Logger _logger("LoggerUTest.flag.log", Logger::FINE, false);
+        TS_ASSERT(_logger.get_print_to_file_flag());
+
+        _logger.set_print_to_file_flag(false);
+        TS_ASSERT(!_logger.get_print_to_file_flag());
+
+        Logger copied(_logger);
+        TS_ASSERT(!copied.get_print_to_file_flag());
+    }
+
+    // With file logging disabled, nothing is written to the log file,
+    // at any log level. The file is opened lazily, on the first message,
+    // so it must never appear.
+    void testFileLoggingDisabled()
+    {
+        const char *filename = "LoggerUTest.no-file.log";
+        remove(filename);
+
+        Logger _logger(filename, Logger::FINE, false);
+        _logger.set_print_to_file_flag(false);
+
+        _logger.error("error message");
+        _logger.warn ("warn message");
+        _logger.info ("info message");
+        _logger.debug("debug message");
+        _logger.fine ("fine message");
+        _logger.flush();
+
+        std::ifstream fin(filename);
+        bool exists = fin.is_open();
+        if (exists) fin.close();
+        TS_ASSERT(!exists);
+        remove(filename);
+    }
+
+    // With file logging disabled, stdout logging continues to work, at
+    // every log level; the log file is still never created.
+    void testStdoutWithFileLoggingDisabled()
+    {
+        const char *filename = "LoggerUTest.stdout-only.log";
+        remove(filename);
+
+        Logger _logger(filename, Logger::FINE, false);
+        _logger.set_print_to_file_flag(false);
+        _logger.set_print_to_stdout_flag(true);
+
+        // Capture stdout while logging one message at each level.
+        std::ostringstream captured;
+        std::streambuf *saved = std::cout.rdbuf(captured.rdbuf());
+
+        _logger.set_level(Logger::ERROR); _logger.error("m-error");
+        _logger.set_level(Logger::WARN);  _logger.warn ("m-warn");
+        _logger.set_level(Logger::INFO);  _logger.info ("m-info");
+        _logger.set_level(Logger::DEBUG); _logger.debug("m-debug");
+        _logger.set_level(Logger::FINE);  _logger.fine ("m-fine");
+        _logger.flush();
+
+        std::cout.rdbuf(saved);
+
+        std::string out = captured.str();
+        TS_ASSERT(out.find("[ERROR] m-error") != std::string::npos);
+        TS_ASSERT(out.find("[WARN] m-warn") != std::string::npos);
+        TS_ASSERT(out.find("[INFO] m-info") != std::string::npos);
+        TS_ASSERT(out.find("[DEBUG] m-debug") != std::string::npos);
+        TS_ASSERT(out.find("[FINE] m-fine") != std::string::npos);
+
+        // And the log file was never created.
+        std::ifstream fin(filename);
+        bool exists = fin.is_open();
+        if (exists) fin.close();
+        TS_ASSERT(!exists);
+        remove(filename);
+    }
+
 }; // class

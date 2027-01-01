@@ -171,6 +171,19 @@ public:
     bool get_print_to_stdout_flag() const;
 
     /**
+     * If set, log messages are printed to the log file. If cleared,
+     * messages are not written to the log file at all; stdout logging,
+     * if enabled by set_print_to_stdout_flag(), continues to work as
+     * usual, subject only to the log level. Set by default.
+     */
+    void set_print_to_file_flag(bool);
+
+    /**
+     * Get the value of the current print to file flag.
+     */
+    bool get_print_to_file_flag() const;
+
+    /**
      * If set, the logging level is printed as a part
      * of the message,
      */
@@ -334,6 +347,7 @@ private:
     bool threadIdEnabled;
     bool logEnabled;
     bool printToStdout;
+    bool printToFile;
     bool printLevel;
     bool syncEnabled;
 

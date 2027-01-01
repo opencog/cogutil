@@ -347,6 +347,7 @@ Logger::Logger(const std::string &fname, Logger::Level level, bool tsEnabled)
     this->threadIdEnabled = false;
     this->printLevel = true;
     this->printToStdout = false;
+    this->printToFile = true;
     this->syncEnabled = false;
 
     this->logEnabled = true;
@@ -372,6 +373,7 @@ void Logger::set(const Logger& log)
     this->component.assign(log.component);
     this->currentLevel = log.currentLevel;
     this->printToStdout = log.printToStdout;
+    this->printToFile = log.printToFile;
     this->printLevel = log.printLevel;
     this->backTraceLevel = log.backTraceLevel;
     this->timestampEnabled = log.timestampEnabled;
@@ -478,6 +480,16 @@ bool Logger::get_print_to_stdout_flag() const
     return printToStdout;
 }
 
+void Logger::set_print_to_file_flag(bool flag)
+{
+    printToFile = flag;
+}
+
+bool Logger::get_print_to_file_flag() const
+{
+    return printToFile;
+}
+
 void Logger::set_print_level_flag(bool flag)
 {
     printLevel = flag;
@@ -510,7 +522,9 @@ void Logger::log(Logger::Level level, const std::string &txt)
     // Don't log if not enabled, or level is too low.
     if (!logEnabled) return;
     if (level > currentLevel) return;
-    if (nullptr == _log_writer) return;
+
+    // Nothing to do if neither the log file nor stdout is wanted.
+    if (!printToFile and not printToStdout) return;
 
     std::ostringstream oss;
     if (timestampEnabled)
@@ -548,19 +562,22 @@ void Logger::log(Logger::Level level, const std::string &txt)
     }
 #endif
 
-    _log_writer->qmsg(oss.str());
+    if (printToFile and nullptr != _log_writer)
+    {
+        _log_writer->qmsg(oss.str());
 
-    // If the queue gets too full, block until it's flushed to
-    // file. This can sometimes happen, if some component is spewing
-    // lots of debugging messages in a tight loop.
-    if (_log_writer->size() > max_queue_size_allowed) flush();
+        // If the queue gets too full, block until it's flushed to
+        // file. This can sometimes happen, if some component is spewing
+        // lots of debugging messages in a tight loop.
+        if (_log_writer->size() > max_queue_size_allowed) flush();
 
-    // Errors are associated with imminent crashes. Make sure that the
-    // stack trace is written to disk *before* the crash happens! Yes,
-    // this introduces latency and lag. Tough. Don't generate errors.
-    if (level <= backTraceLevel) flush();
+        // Errors are associated with imminent crashes. Make sure that the
+        // stack trace is written to disk *before* the crash happens! Yes,
+        // this introduces latency and lag. Tough. Don't generate errors.
+        if (level <= backTraceLevel) flush();
 
-    if (syncEnabled) flush();
+        if (syncEnabled) flush();
+    }
 
     // Write to stdout.
     if (printToStdout)
@@ -572,6 +589,9 @@ void Logger::log(Logger::Level level, const std::string &txt)
 
 void Logger::backtrace()
 {
+    // The backtrace is a file-only output; with file logging disabled,
+    // there is nowhere to put it.
+    if (!printToFile) return;
     if (nullptr == _log_writer) return;
 
     static const unsigned int max_queue_size_allowed = 1024;
